@@ -39,8 +39,7 @@ const C = { bg: "#F5F6F8", white: "#FFFFFF", ink: "#202733", sub: "#647082",
   greenBg: "#E9F6EE", blue: "#375A80", blueBg: "#EDF4FC", amber: "#95610C",
   amberBg: "#FFF7E8", danger: "#AF2634" };
 const PREFIX = "rh:demo:attendance:v2:"; // Conserva acuses anteriores sin perderlos.
-// Valor informativo indicado por RRHH; no cambia las reglas de marcación.
-const DURACION_COMIDA_ASIGNADA_RH = "1 hora";
+
 const norm = p => /^\d{1,8}$/.test(String(p ?? "").trim())
   ? String(p).trim().padStart(8, "0") : "";
 const mailOK = v => /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(String(v || "")) && String(v).length <= 241;
@@ -352,7 +351,24 @@ export default function RHAsistencia() {
   const activos = useMemo(() => records.filter(r => r.demo !== true), [records]);
   const empleadoVigente = estadoSAP.perfil || employee;
   const policy = empleadoVigente ? clasificarEmpleadoRH(empleadoVigente) : null;
-  const comidaSAP = policy?.confianza ? obtenerHorarioComidaRH(empleadoVigente) : null;
+  const comidaSAP = policy?.confianza
+  ? obtenerHorarioComidaRH(empleadoVigente)
+  : null;
+
+// Duración de comida obtenida desde EmployeeSet.
+const duracionComidaMin = comidaSAP?.valido &&
+  Number.isFinite(comidaSAP.duracionMin) &&
+  comidaSAP.duracionMin > 0
+    ? comidaSAP.duracionMin
+    : null;
+
+const duracionComidaTexto = duracionComidaMin !== null
+  ? comidaSAP.textoDuracion
+  : "No especificado";
+
+const duracionComidaSeg = duracionComidaMin !== null
+  ? duracionComidaMin * 60
+  : null;
   const turno = empleadoVigente ? obtenerTurnoDelDia(empleadoVigente.scheduleDetail, ahora) : null;
   const fechaJornada = turno?.fechaJornada || today;
 
@@ -706,12 +722,31 @@ export default function RHAsistencia() {
   // No depende de un contador en memoria: al volver a abrir la pantalla se recalcula.
   // Es solo informativo: no habilita ni bloquea P15/P25.
   useEffect(() => {
-    if (!inicioComidaVista || regresoComidaVista) return undefined;
+  if (
+    !inicioComidaVista ||
+    regresoComidaVista ||
+    salidaVista ||
+    fechaHoraRegistroRH(inicioComidaVista) === null
+  ) {
+    return undefined;
+  }
+
+  setRelojComidaMs(Date.now());
+
+  const intervalo = setInterval(() => {
     setRelojComidaMs(Date.now());
-    const intervalo = setInterval(() => setRelojComidaMs(Date.now()), 1000);
-    return () => clearInterval(intervalo);
-  }, [inicioComidaVista?.date, inicioComidaVista?.registerHour,
-    inicioComidaVista?.time, regresoComidaVista?.date, regresoComidaVista?.registerHour]);
+  }, 1000);
+
+  return () => clearInterval(intervalo);
+
+}, [
+  inicioComidaVista?.date,
+  inicioComidaVista?.registerHour,
+  inicioComidaVista?.time,
+  !!inicioComidaVista,
+  !!regresoComidaVista,
+  !!salidaVista,
+]);
   const hayPendientesRevisionOffline = pendientesOffline.some(p =>
     ["enviando", "incierto", "revision", "rechazado"].includes(p.estado));
   const entrada = ultimo(aceptados, "entrada");
@@ -1150,10 +1185,18 @@ export default function RHAsistencia() {
     }
     setMotivo("Laboral"); setComentario(""); setRecuperarTiempo(false);
     const avisoComida = tipo === "comida_inicio"
-      ? `Tu tiempo asignado de comida es de ${DURACION_COMIDA_ASIGNADA_RH}. Registra tu regreso dentro de la ventana permitida.`
-      : tipo === "comida_fin"
-        ? `Tu regreso quedará registrado a la hora actual. Recuerda que tienes ${DURACION_COMIDA_ASIGNADA_RH} asignada para comer.`
-        : resultado.aviso;
+    ? (
+        duracionComidaMin !== null
+          ? `Tu tiempo asignado de comida es de ${duracionComidaTexto}. Registra tu regreso dentro del horario permitido.`
+          : "Registra tu regreso dentro del horario permitido."
+      )
+    : tipo === "comida_fin"
+      ? (
+          duracionComidaMin !== null
+            ? `Tu regreso quedará registrado a la hora actual. Tiempo asignado de comida: ${duracionComidaTexto}.`
+            : "Tu regreso de comida quedará registrado a la hora actual."
+        )
+      : resultado.aviso;
     setDialog({ tipo, offline: sinConexion === true, aviso: esCuartoAhora ?
       "Este sería el cuarto retardo de tu ciclo mensual. Se enviará únicamente la entrada; los demás checks quedarán bloqueados por inasistencia." : avisoComida,
       late: !esCuartoAhora && !!resultado.retardo,
@@ -1542,12 +1585,36 @@ export default function RHAsistencia() {
   const finComidaMs = regresoComidaVista ? fechaHoraRegistroRH(regresoComidaVista) : null;
   const minutosComidaReal = inicioComidaMs !== null && finComidaMs !== null && finComidaMs >= inicioComidaMs
     ? Math.floor((finComidaMs - inicioComidaMs) / 60000) : null;
-  const comidaEnCurso = !!inicioComidaVista && !regresoComidaVista && inicioComidaMs !== null;
-  const segundosComida = comidaEnCurso ? Math.max(0, Math.floor((relojComidaMs - inicioComidaMs) / 1000)) : 0;
-  const textoCronometroComida = [
-    Math.floor(segundosComida / 3600), Math.floor(segundosComida % 3600 / 60), segundosComida % 60,
-  ].map(n => String(n).padStart(2, "0")).join(":");
-  const comidaSuperoHora = comidaEnCurso && segundosComida >= 60 * 60;
+  const comidaEnCurso =
+  !!inicioComidaVista &&
+  !regresoComidaVista &&
+  !salidaVista &&
+  inicioComidaMs !== null;
+
+const segundosComida = comidaEnCurso
+  ? Math.max(
+      0,
+      Math.floor((relojComidaMs - inicioComidaMs) / 1000)
+    )
+  : 0;
+
+const textoCronometroComida = [
+  Math.floor(segundosComida / 3600),
+  Math.floor((segundosComida % 3600) / 60),
+  segundosComida % 60,
+]
+  .map(n => String(n).padStart(2, "0"))
+  .join(":");
+
+const comidaSuperoTiempo =
+  comidaEnCurso &&
+  duracionComidaSeg !== null &&
+  segundosComida > duracionComidaSeg;
+
+const comidaCumplioTiempo =
+  comidaEnCurso &&
+  duracionComidaSeg !== null &&
+  segundosComida === duracionComidaSeg;
   // No presentar el estado provisional de los acuses locales como resultado definitivo
   // mientras aún falta validar EmployeeSet + AttendanceHistorySet en SAP.
   const verificandoSAP = sinConexion !== true && !sapListo && !estadoSAP.error &&
@@ -1836,21 +1903,53 @@ export default function RHAsistencia() {
             {policy?.razon || "Tu asistencia no está habilitada desde la aplicación."}
           </Text>}
           {pantallaJornadaDisponible && faltaModalidad && <Text style={s.note}>Primero confirma tu modalidad de trabajo.</Text>}
-          {/* Mostrar el cronómetro solo después de registrar el inicio de comida.
-              La duración es informativa; el rango real sigue controlando los marcajes. */}
-          {pantallaJornadaDisponible && policy?.confianza && comidaEnCurso &&
-            !viajeActivo && modalidadEfectiva !== "Viaje de negocios" &&
-            comidaSAP?.valido && <View style={s.comidaInfoBox} accessible
-              accessibilityLabel={`Comida iniciada. Tiempo transcurrido: ${textoCronometroComida}. Tiempo asignado: ${DURACION_COMIDA_ASIGNADA_RH}.`}>
-              <View style={s.comidaInfoHeading}>
-                <Ionicons name="timer-outline" size={19} color={C.blue}/>
-                <Text style={s.comidaInfoLabel}>Comida en curso · {DURACION_COMIDA_ASIGNADA_RH} asignada</Text>
-              </View>
-              <Text style={s.comidaInfoDuration}>{textoCronometroComida}</Text>
-              <Text style={s.comidaInfoFootnote}>
-                {comidaSuperoHora ? "Superaste tu hora asignada." : "Tiempo transcurrido."}
-              </Text>
-            </View>}
+          {/* Cronómetro de comida con duración dinámica de EmployeeSet. */}
+{pantallaJornadaDisponible &&
+  policy?.confianza &&
+  comidaEnCurso &&
+  !viajeActivo &&
+  modalidadEfectiva !== "Viaje de negocios" &&
+  comidaSAP?.valido && (
+    <View
+      style={s.comidaInfoBox}
+      accessible
+      accessibilityLabel={
+        `Comida iniciada. Tiempo transcurrido: ${textoCronometroComida}. ` +
+        `Tiempo asignado: ${duracionComidaTexto}.`
+      }
+    >
+      <View style={s.comidaInfoHeading}>
+        <Ionicons
+          name="timer-outline"
+          size={19}
+          color={C.blue}
+        />
+
+        <Text style={s.comidaInfoLabel}>
+          {duracionComidaMin !== null
+            ? `Comida en curso · ${duracionComidaTexto}`
+            : "Comida en curso"}
+        </Text>
+      </View>
+
+      <Text style={s.comidaInfoDuration}>
+        {textoCronometroComida}
+      </Text>
+
+      <Text
+        style={[
+          s.comidaInfoFootnote,
+          comidaSuperoTiempo && { color: C.amber },
+        ]}
+      >
+        {comidaSuperoTiempo
+          ? "Superaste tu tiempo asignado."
+          : comidaCumplioTiempo
+            ? "Cumpliste tu tiempo asignado."
+            : "Tiempo transcurrido."}
+      </Text>
+    </View>
+  )}
           {pantallaJornadaDisponible && !!entradaVista && policy?.confianza &&
             !viajeActivo && modalidadEfectiva !== "Viaje de negocios" &&
             comidaSAP && !comidaSAP.valido && <Text style={s.warning}>
