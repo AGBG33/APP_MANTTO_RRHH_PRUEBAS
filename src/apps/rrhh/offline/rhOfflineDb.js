@@ -44,6 +44,7 @@ function fechasDelPeriodo(desde, hasta) {
 
 const PERFIL_PERMITIDO = [
   "personalNumber", "fullName", "email", "shift", "position", "zone",
+  "personalArea", "positionCode",
   "hourly", "base", "centerOffice", "status", "descriptionStatus",
   "registerType", "authorisedRegister", "centerCode", "scheduleCode",
   "scheduleDetail", "role", "groupPerson", "groupPersonDescription",

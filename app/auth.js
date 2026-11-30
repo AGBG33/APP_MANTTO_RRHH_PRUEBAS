@@ -1,56 +1,73 @@
-// app/auth.js
 import React, { useEffect, useRef, useState } from "react";
-import { View, Text, ActivityIndicator } from "react-native";
+import { View, Text, ActivityIndicator, Pressable, StyleSheet } from "react-native";
 import { router, useLocalSearchParams } from "expo-router";
-import AsyncStorage from "@react-native-async-storage/async-storage";
-
 import { useAuth } from "../src/core/auth/index";
-import { API_URL } from "../src/core/api/index";
+import { useSapModuleAccess } from "../src/shell/modules/SapModuleAccessContext";
 
 export default function AuthCallbackScreen() {
   const params = useLocalSearchParams();
-  const { finishSSO } = useAuth();
-
-  const ran = useRef(false);
+  const { finishSSO, logout, user, loading: authLoading } = useAuth();
+  const { settled, loading } = useSapModuleAccess();
+  const iniciado = useRef(false);
+  const navegando = useRef(false);
+  const [completado, setCompletado] = useState(false);
   const [error, setError] = useState("");
+  const [saliendo, setSaliendo] = useState(false);
 
   useEffect(() => {
-    if (ran.current) return;
-    ran.current = true;
-
+    if (iniciado.current) return;
+    iniciado.current = true;
     (async () => {
       try {
-        // Si Azure regresó access_denied (cancelación del usuario),
-        // no se mostrará error: regresamos al login
-        if (params?.error === "access_denied" && !params?.code) {
-          await AsyncStorage.removeItem("sso_code_verifier");
-          router.replace("/(auth)/login");
-          return;
-        }
-
-        await finishSSO(params);
+        const resultado = await finishSSO(params);
+        if (resultado?.ok === true) setCompletado(true);
+        else if (!resultado?.cancelled) setError("No se pudo completar el inicio de sesion.");
       } catch (e) {
-        setError(e?.message ? String(e.message) : "No se pudo completar SSO");
+        setError(e?.message || "No se pudo completar el inicio de sesion.");
       }
     })();
   }, [params, finishSSO]);
 
+  useEffect(() => {
+    if (navegando.current || error || saliendo || !completado || authLoading) return;
+    if (!user) {
+      setError("La sesion ya no esta disponible. Vuelve a iniciar sesion.");
+      return;
+    }
+    if (!settled || loading) return;
+    navegando.current = true;
+    router.replace("/inicio");
+  }, [completado, authLoading, user, settled, loading, error, saliendo]);
+
   return (
-    <View style={{ flex: 1, alignItems: "center", justifyContent: "center", padding: 16 }}>
+    <View style={styles.container}>
       {error ? (
         <>
-          <Text style={{ fontSize: 16, fontWeight: "700", marginBottom: 8 }}>Error de SSO</Text>
-          <Text style={{ textAlign: "center", marginBottom: 12 }}>{error}</Text>
-
-          <Text style={{ fontSize: 12, opacity: 0.7, textAlign: "center" }}>API_URL usada:</Text>
-          <Text style={{ fontSize: 12, fontWeight: "700", textAlign: "center" }}>{API_URL}</Text>
+          <Text style={styles.errorTitle}>No se pudo iniciar sesión</Text>
+          <Text style={styles.message}>{error}</Text>
+          <Pressable disabled={saliendo} style={styles.button} onPress={async () => {
+            setSaliendo(true);
+            try { await logout({ cancelSso: true }); }
+            catch (e) { setError(e?.message || "No se pudo limpiar la sesion."); }
+            finally { setSaliendo(false); }
+          }}>
+            <Text style={styles.buttonText}>Volver al inicio de sesión</Text>
+          </Pressable>
         </>
       ) : (
         <>
-          <ActivityIndicator />
-          <Text style={{ marginTop: 10 }}>Iniciando sesión...</Text>
+          <ActivityIndicator size="large" color="#0B1F3B" />
+          <Text style={styles.message}>Iniciando sesión...</Text>
         </>
       )}
     </View>
   );
 }
+
+const styles = StyleSheet.create({
+  container: { flex: 1, alignItems: "center", justifyContent: "center", backgroundColor: "#F3F5F8", padding: 24 },
+  message: { marginTop: 14, fontSize: 14, fontWeight: "500", color: "#64748B", textAlign: "center" },
+  errorTitle: { fontSize: 18, fontWeight: "700", color: "#0B1F3B", textAlign: "center" },
+  button: { marginTop: 24, backgroundColor: "#0B1F3B", paddingVertical: 14, paddingHorizontal: 22, borderRadius: 10 },
+  buttonText: { color: "#FFFFFF", fontWeight: "600" },
+});

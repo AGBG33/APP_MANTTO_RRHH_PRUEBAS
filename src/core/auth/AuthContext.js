@@ -680,6 +680,10 @@ export const AuthProvider = ({ children }) => {
      SSO INICIAR
      ========================= */
 
+  // Un callback puede montar mas de una pantalla. Compartir el resultado
+  // del mismo codigo dentro de este AuthProvider, sin repetir el intercambio PKCE.
+  const callbackSSORef = useRef(null);
+
   const loginSSO = async () => {
     const online = await isOnline();
 
@@ -701,6 +705,7 @@ export const AuthProvider = ({ children }) => {
       Antes de iniciar un login NUEVO sí limpiamos cualquier verifier viejo.
       De esta forma nunca reutilizamos un PKCE de otro intento.
     */
+    if (callbackSSORef.current) callbackSSORef.current.invalidado = true;
     await clearSsoAttempt("before_new_login");
 
     const discovery = await AuthSession.fetchDiscoveryAsync(ISSUER);
@@ -834,7 +839,26 @@ export const AuthProvider = ({ children }) => {
      SSO FINALIZAR
      ========================= */
 
-  const finishSSO = async (params) => {
+  const finishSSO = (params) => {
+    const code = params?.code;
+    if (typeof code !== "string" || !code || params?.error) {
+      return procesarCallbackSSO(params);
+    }
+    const anterior = callbackSSORef.current;
+    if (anterior?.code === code) {
+      if (anterior.invalidado) {
+        return Promise.reject(new Error("El intento de inicio de sesion ya termino. Inicia sesion nuevamente."));
+      }
+      return anterior.promise;
+    }
+    const intento = { code, invalidado: false, promise: null };
+    // Registrar antes de ejecutar el trabajo asincrono.
+    callbackSSORef.current = intento;
+    intento.promise = Promise.resolve().then(() => procesarCallbackSSO(params));
+    return intento.promise;
+  };
+
+  const procesarCallbackSSO = async (params) => {
     ssoInProgressRef.current = true;
 
     const code = params?.code;
@@ -1036,8 +1060,6 @@ export const AuthProvider = ({ children }) => {
 
     await scheduleRefresh();
 
-    router.replace("/inicio");
-
     return { ok: true };
   };
 
@@ -1133,7 +1155,7 @@ export const AuthProvider = ({ children }) => {
      LOGOUT
      ========================= */
 
-  const logout = async () => {
+  const logout = async (options) => {
     /*
       Si un 401 dispara logout justo mientras Microsoft está devolviendo
       el callback, limpiamos la sesión VIEJA pero NO:
@@ -1145,7 +1167,7 @@ export const AuthProvider = ({ children }) => {
     */
     const ssoActive = await hasActiveSsoAttempt();
 
-    if (ssoActive) {
+    if (ssoActive && options?.cancelSso !== true) {
       console.log(
         "[AUTH] Logout solicitado durante SSO; se limpia sólo la sesión anterior"
       );
@@ -1163,6 +1185,7 @@ export const AuthProvider = ({ children }) => {
     /*
       Logout normal: aquí sí limpiamos sesión y cualquier intento PKCE viejo.
     */
+    if (callbackSSORef.current) callbackSSORef.current.invalidado = true;
     await clearSessionLocal({
       preserveSso: false,
     });

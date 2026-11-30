@@ -5,8 +5,10 @@
 
 import React, { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState } from "react";
 import NetInfo from "@react-native-community/netinfo";
+import { AppState } from "react-native";
+
 import { useAuth } from "../../../core/auth/index";
-import { obtenerEmpleadoRH } from "../services/rhEmployees";
+import { obtenerEmpleadoRH, VIGENCIA_SAP_MS, INTERVALO_PERMISOS_MS, REINTENTO_SAP_MS, esFalloTemporalSAP } from "../services/rhEmployees";
 import { guardarPerfilRHCache, leerPerfilRHCachePorCorreo,
   guardarHistorialRHCache, leerHistorialRHCache,
   iniciarConsultaHistorialRH } from "../offline/rhOfflineDb";
@@ -21,7 +23,7 @@ const SapEmployeeContext = createContext(null);
 // Coincide con el maximo de sesion local de AuthContext (15 dias).
 // La lectura del perfil no confirma un envio a SAP; cada marcacion offline
 // tiene validaciones propias y queda pendiente hasta sincronizar.
-const MAX_LECTURA_OFFLINE_MS = 15 * 24 * 60 * 60 * 1000;
+const MAX_LECTURA_OFFLINE_MS = VIGENCIA_SAP_MS;
 // Un emulador puede retroceder el reloj durante pruebas de turnos nocturnos.
 // Produccion: solo 5 minutos de tolerancia. DEV: hasta 72 horas para pruebas.
 // No se usa esta tolerancia para permitir registros con cuentas diferentes.
@@ -33,19 +35,11 @@ function antiguedadAceptable(guardadoEn, maxMs = MAX_LECTURA_OFFLINE_MS) {
     diferencia >= -MARGEN_RELOJ_ATRAS_MS && diferencia <= maxMs;
 }
 const ESTADO_INICIAL = {
-  identity: "", loading: false, employee: null, error: "",
+  identity: "", loading: false, refreshing: false, employee: null, error: "",
+  perfilVerificadoEn: null, retryable: false,
   origenPerfil: null, perfilGuardadoEn: null, perfilDesactualizado: false,
   estadoOffline: "desconocido", // preparando | listo | falta_historial | cache | desconocido
 };
-
-function falloDeTransporte(error) {
-  // Un rechazo de autenticacion o una respuesta de SAP NO se interpreta como modo offline.
-  if (error?.response?.status) return false;
-  const codigo = String(error?.code || "");
-  const mensaje = String(error?.message || "");
-  return /ERR_NETWORK|ECONNABORTED|ETIMEDOUT|ENETUNREACH|ENOTFOUND/i.test(codigo) ||
-    /network error|network request failed|timeout|timed out|sin conexi[oó]n/i.test(mensaje);
-}
 
 export function SapEmployeeProvider({ children }) {
   const { user, loading: authLoading } = useAuth();
@@ -54,8 +48,14 @@ export function SapEmployeeProvider({ children }) {
   const [sequence, setSequence] = useState(0);
   const [state, setState] = useState(ESTADO_INICIAL);
   const redAnteriorRef = useRef(null);
+  const enCursoRef = useRef(false);
+  const ultimoIntentoRef = useRef(0);
+  const soloPermisosRef = useRef(false);
 
-  const refresh = useCallback(() => setSequence(n => n + 1), []);
+  const refresh = useCallback(opciones => {
+    soloPermisosRef.current = opciones?.soloPermisos === true;
+    setSequence(n => n + 1);
+  }, []);
 
   useEffect(() => {
     let live = true;
@@ -70,11 +70,29 @@ export function SapEmployeeProvider({ children }) {
       return () => { live = false; };
     }
 
-    setState({ ...ESTADO_INICIAL, identity, loading: true });
+    const soloPermisos = soloPermisosRef.current;
+    soloPermisosRef.current = false;
+    let previo = state.identity === identity && state.employee?.numeroConfirmadoEnSAP === true &&
+      antiguedadAceptable(state.perfilVerificadoEn) ? state : null;
+    enCursoRef.current = true;
+    ultimoIntentoRef.current = Date.now();
+    setState(previo ? { ...previo, loading: false, refreshing: true, error: "" }
+      : { ...ESTADO_INICIAL, identity, loading: true });
+
+    // El perfil en memoria solo se reutiliza para la misma cuenta y sin rechazo de SAP.
+    const conservarPerfil = () => {
+      if (!live || !previo || !antiguedadAceptable(previo.perfilVerificadoEn)) return false;
+      setState(actual => actual.identity !== identity ? actual : {
+        ...actual, employee: previo.employee, loading: false, refreshing: false,
+        error: "", origenPerfil: "cache", perfilDesactualizado: true, retryable: true,
+        estadoOffline: actual.estadoOffline === "listo" ? "listo" : "falta_historial",
+      });
+      return true;
+    };
 
     // Solo leer una copia que previamente haya sido confirmada por EmployeeSet,
     // pertenezca al correo de la sesion local y tenga una vigencia razonable.
-    const recuperarPerfilGuardado = async () => {
+    const recuperarPerfilGuardado = async (pendiente = false) => {
       try {
         const copia = await leerPerfilRHCachePorCorreo(email);
         if (!live) return false;
@@ -108,9 +126,10 @@ export function SapEmployeeProvider({ children }) {
           }
         } catch (_) {}
         if (!live) return false;
-        setState({ identity, loading: false, employee: empleado, error: "",
-          origenPerfil: "cache", perfilGuardadoEn: guardadoEn,
-          perfilDesactualizado: !copia.reciente, estadoOffline });
+        previo = { identity, loading: false, refreshing: pendiente, employee: empleado, error: "",
+          perfilVerificadoEn: guardadoEn, origenPerfil: "cache", perfilGuardadoEn: guardadoEn,
+          perfilDesactualizado: !copia.reciente, estadoOffline, retryable: true };
+        setState(previo);
         if (__DEV__) console.log("[RRHH][OFFLINE] Perfil guardado recuperado.");
         return true;
       } catch (error) {
@@ -121,15 +140,18 @@ export function SapEmployeeProvider({ children }) {
 
     const cargar = async () => {
       try {
+        // Recuperar el perfil vigente mientras se confirma de nuevo en SAP.
+        if (!previo) await recuperarPerfilGuardado(true);
+        if (!live) return;
         const red = await NetInfo.fetch();
         if (!live) return;
         const sinInternet = red.isConnected === false || red.isInternetReachable === false;
         if (sinInternet) {
-          const recuperado = await recuperarPerfilGuardado();
+          const recuperado = conservarPerfil() || await recuperarPerfilGuardado();
           if (!live) return;
           if (!recuperado) {
             setState({ ...ESTADO_INICIAL, identity,
-              error: "No hay conexión ni información laboral guardada. Conéctate a internet para consultar tu perfil por primera vez." });
+              retryable: true, error: "No hay conexión ni información laboral guardada. Conéctate a internet para consultar tu perfil por primera vez." });
           }
           return;
         }
@@ -151,16 +173,29 @@ export function SapEmployeeProvider({ children }) {
 
         // El usuario ve el perfil validado en cuanto responde SAP. La precarga
         // del historial mensual empieza AQUI, al iniciar sesion, sin visitar Historial.
-        setState({ identity, loading: false, employee: empleado, error: "",
-          origenPerfil: "sap", perfilGuardadoEn: null, perfilDesactualizado: false,
-          estadoOffline: "preparando" });
+        const mismoPerfil = previo && JSON.stringify(previo.employee) === JSON.stringify(empleado);
+        const conservarHistorial = soloPermisos && mismoPerfil && previo.estadoOffline === "listo" &&
+          hoyISO(new Date(previo.perfilVerificadoEn)) === hoyISO(new Date());
+        setState({ identity, loading: false, refreshing: false,
+          employee: mismoPerfil ? previo.employee : empleado, error: "",
+          perfilVerificadoEn: Date.now(), origenPerfil: "sap",
+          perfilGuardadoEn: previo?.perfilGuardadoEn ?? null, perfilDesactualizado: false,
+          estadoOffline: conservarHistorial ? "listo" : "preparando" });
 
         if (empleado.numeroConfirmadoEnSAP === true) {
           try {
             const guardadoEn = await guardarPerfilRHCache({
               personalNumber: empleado.personalNumber, email, perfil: empleado,
             });
-            if (live && __DEV__) console.log("[RRHH][CACHE] Perfil validado guardado correctamente.");
+            if (!live) return;
+            if (__DEV__) console.log("[RRHH][CACHE] Perfil validado guardado correctamente.");
+            // Una revalidacion de permisos con perfil identico no vuelve a descargar el mes.
+            if (conservarHistorial) {
+              setState(anterior => anterior.identity !== identity ? anterior : {
+                ...anterior, perfilGuardadoEn: guardadoEn,
+              });
+              return;
+            }
             const turno = obtenerTurnoDelDia(empleado.scheduleDetail, new Date());
             const mes = mesLaboralRH(turno?.fechaJornada || hoyISO(new Date()));
             const params = { personalNumber: empleado.personalNumber, email,
@@ -194,8 +229,8 @@ export function SapEmployeeProvider({ children }) {
         }
       } catch (error) {
         if (!live) return;
-        if (falloDeTransporte(error)) {
-          const recuperado = await recuperarPerfilGuardado();
+        if (esFalloTemporalSAP(error)) {
+          const recuperado = conservarPerfil() || await recuperarPerfilGuardado();
           if (!live || recuperado) return;
         }
         const code = error?.response?.status;
@@ -204,12 +239,40 @@ export function SapEmployeeProvider({ children }) {
           : code === 403
           ? "No tienes autorizacion para consultar tu informacion. Contacta a soporte."
           : "No pudimos consultar tus datos en este momento. Revisa tu conexion e intentalo otra vez.";
-        setState({ ...ESTADO_INICIAL, identity, error: mensaje });
+        setState({ ...ESTADO_INICIAL, identity, error: mensaje, retryable: esFalloTemporalSAP(error) });
+      } finally {
+        if (live) enCursoRef.current = false;
       }
     };
     cargar();
-    return () => { live = false; };
-  }, [authLoading, user, identity, email, sequence]);
+    return () => { live = false; enCursoRef.current = false; };
+  }, [authLoading, identity, email, sequence]);
+
+  // Revisar perfil y permisos cada 8 horas, no en cada navegacion.
+  useEffect(() => {
+    if (authLoading || !identity || !email) return;
+    let live = true;
+    let comprobando = false;
+    const comprobar = async () => {
+      const edad = Date.now() - ultimoIntentoRef.current;
+      const intervalo = state.retryable || state.origenPerfil === "cache" ? REINTENTO_SAP_MS : INTERVALO_PERMISOS_MS;
+      if (!live || comprobando || enCursoRef.current || AppState.currentState !== "active" ||
+          (edad >= 0 && edad < intervalo)) return;
+      comprobando = true;
+      try {
+        const red = await NetInfo.fetch();
+        if (live && !enCursoRef.current && red.isConnected === true &&
+            red.isInternetReachable !== false && AppState.currentState === "active") {
+          ultimoIntentoRef.current = Date.now();
+          refresh({ soloPermisos: true });
+        }
+      } catch (_) { /* Se comprobara en la siguiente oportunidad. */ }
+      finally { comprobando = false; }
+    };
+    const timer = setInterval(comprobar, 60000);
+    const sub = AppState.addEventListener("change", estado => { if (estado === "active") comprobar(); });
+    return () => { live = false; clearInterval(timer); sub.remove(); };
+  }, [authLoading, identity, email, refresh, state.retryable, state.origenPerfil]);
 
   // Actualizar el origen del perfil al perder o recuperar la conexion,
   // una sola vez por transicion de red.
@@ -237,9 +300,10 @@ export function SapEmployeeProvider({ children }) {
         }
       }
       // Al recuperar internet, actualizar el perfil cacheado desde SAP.
-      if (redAnterior === false && online && cuentaActual &&
-          state.origenPerfil === "cache") {
-        refresh();
+      if (redAnterior === false && online && cuentaActual && identity &&
+          !enCursoRef.current && (state.origenPerfil === "cache" || state.retryable) &&
+          Date.now() - ultimoIntentoRef.current >= REINTENTO_SAP_MS) {
+        refresh({ soloPermisos: true });
       }
       redAnteriorRef.current = online;
     });
@@ -256,10 +320,12 @@ export function SapEmployeeProvider({ children }) {
   const perfilDesactualizado = matched && !state.loading ? state.perfilDesactualizado : false;
   const estadoOffline = matched && !state.loading ? state.estadoOffline : "desconocido";
 
+  const refreshing = matched && Boolean(state.refreshing);
+  const perfilVerificadoEn = matched ? state.perfilVerificadoEn : null;
   const value = useMemo(() => ({
-    employee, email, loading, error, refresh,
+    employee, email, loading, refreshing, perfilVerificadoEn, retryable: matched && Boolean(state.retryable), error, refresh,
     origenPerfil, perfilGuardadoEn, perfilDesactualizado, estadoOffline,
-  }), [employee, email, loading, error, refresh,
+  }), [employee, email, loading, refreshing, perfilVerificadoEn, matched, state.retryable, error, refresh,
     origenPerfil, perfilGuardadoEn, perfilDesactualizado, estadoOffline]);
 
   return <SapEmployeeContext.Provider value={value}>{children}</SapEmployeeContext.Provider>;

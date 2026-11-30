@@ -1,5 +1,5 @@
 // app/login/index.js
-import React, { useEffect, useState } from "react";
+import React, { useState } from "react";
 import {
   View,
   Text,
@@ -11,7 +11,6 @@ import {
   ActivityIndicator,
 } from "react-native";
 import { useAuth } from "../../src/core/auth/index";
-import { router } from "expo-router";
 
 const COLORS = {
   bg: "#F3F4F6",
@@ -30,16 +29,9 @@ const BRAND = {
 };
 
 export default function LoginScreen() {
-  const { user, loginSSO, loading } = useAuth();
+  const { loginSSO, loading } = useAuth();
   const [error, setError] = useState("");
   const [sending, setSending] = useState(false);
-
-  useEffect(() => {
-    if (!loading && user) {
-      router.replace("/inicio");
-    }
-  }, [user, loading]);
-
   const handleLoginSSO = async () => {
     setError("");
     setSending(true);

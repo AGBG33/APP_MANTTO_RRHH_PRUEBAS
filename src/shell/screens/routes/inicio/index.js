@@ -41,7 +41,13 @@ export default function InicioModulos() {
   if (loading) {
     return (
       <View style={styles.loading}>
-        <ActivityIndicator size="large" color="#0B1F3B" />
+        <ActivityIndicator
+          size="large"
+          color="#0B1F3B"
+        />
+        <Text style={styles.loadingText}>
+          Validando permisos...
+        </Text>
       </View>
     );
   }
@@ -155,6 +161,13 @@ const styles = StyleSheet.create({
     flex: 1,
     alignItems: "center",
     justifyContent: "center",
+    backgroundColor: "#F3F5F8",
+  },
+  loadingText: {
+    marginTop: 14,
+    fontSize: 14,
+    color: "#64748B",
+    fontWeight: "500",
   },
   content: {
     padding: 20,

@@ -85,11 +85,23 @@ export async function obtenerEmpleadoRH(identificador) {
     return null;
   } catch (error) {
     const status = error?.response?.status;
-    if (status === 401) throw Error("Tu sesión expiró. Inicia sesión nuevamente.");
-    if (status === 403) throw Error("No tienes permiso para consultar este perfil laboral.");
-    if (status === 404) throw Error("La información del empleado no está disponible temporalmente.");
-    if (status >= 500) throw Error("No pudimos consultar tu perfil laboral. Inténtalo después.");
+    // Conservar response.status y code para clasificar el fallo sin cambiar los mensajes.
+    if (status === 401) error.message = "Tu sesión expiró. Inicia sesión nuevamente.";
+    if (status === 403) error.message = "No tienes permiso para consultar este perfil laboral.";
+    if (status === 404) error.message = "La información del empleado no está disponible temporalmente.";
+    if (status >= 500) error.message = "No pudimos consultar tu perfil laboral. Inténtalo después.";
     throw error;
   }
 }
+// Politica compartida del perfil laboral y autorizaciones locales.
+export const VIGENCIA_SAP_MS = 15 * 24 * 60 * 60 * 1000;
+export const INTERVALO_PERMISOS_MS = 8 * 60 * 60 * 1000;
+export const REINTENTO_SAP_MS = 5 * 60 * 1000;
+export function esFalloTemporalSAP(error) {
+  const status = Number(error?.response?.status);
+  if (status) return [408, 429, 500, 502, 503, 504].includes(status);
+  return /ERR_NETWORK|ECONNABORTED|ETIMEDOUT|ENETUNREACH|ENOTFOUND|network error|network request failed|fetch failed|timeout|timed out|sin conexi[oó]n/i.test(
+    String(error?.code ?? "") + " " + String(error?.message ?? ""));
+}
+
 export default obtenerEmpleadoRH;

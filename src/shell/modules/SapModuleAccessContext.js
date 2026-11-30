@@ -1,24 +1,27 @@
-// Autorizacion de modulos desde SAP. Un proveedor, una consulta por sesion/perfil.
-// Offline: solo reutiliza una autorizacion exitosa anterior, ligada a identidad,
-// area y puesto, con vigencia maxima de 24 horas. Sin cache valido: sin acceso.
-import React, { createContext, useCallback, useContext, useEffect, useMemo, useState } from "react";
+// Autorizaciones SAP: conservar solo la ultima confirmacion vigente de la misma identidad.
+import React, { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState } from "react";
+import { AppState } from "react-native";
 import AsyncStorage from "@react-native-async-storage/async-storage";
 import NetInfo from "@react-native-community/netinfo";
 import { useAuth } from "../../core/auth/index";
 import { correoAutenticadoRH } from "../../core/employee/identity";
 import { useSapEmployee } from "../../apps/rrhh/context/SapEmployeeContext";
 import { consultarModulosAutorizadosSAP } from "./sapModuleCatalogService";
+import { VIGENCIA_SAP_MS, REINTENTO_SAP_MS, esFalloTemporalSAP } from "../../apps/rrhh/services/rhEmployees";
 
 const Context = createContext(null);
 const CACHE_KEY = "sap:module-authorizations:v1";
-const CACHE_MAX_MS = 24 * 60 * 60 * 1000;
-const inicial = { key: "", loading: false, moduleCodes: [], error: "", source: null };
+const CACHE_MAX_MS = VIGENCIA_SAP_MS;
+const inicial = { key: "", loading: false, refreshing: false, moduleCodes: [], verifiedAt: null,
+  error: "", warning: "", source: null, retryable: false };
 const texto = x => String(x ?? "").trim();
+const permitidos = new Set(["Z001", "Z002"]);
+let colaCache = Promise.resolve();
 
 export function identidadAccesoSAP(user, employee) {
   const correo = correoAutenticadoRH(user);
   if (!user || !correo || employee?.numeroConfirmadoEnSAP !== true ||
-      texto(employee?.email).toLowerCase() !== correo) return "";
+      texto(employee?.email).toLowerCase() !== correo || texto(employee?.status) !== "3") return "";
   const nomina = texto(employee?.personalNumber);
   const area = texto(employee?.personalArea);
   const puesto = texto(employee?.positionCode);
@@ -26,88 +29,199 @@ export function identidadAccesoSAP(user, employee) {
   return JSON.stringify([correo, nomina, area, puesto, texto(user?.id ?? user?.oid ?? user?.azure_oid)]);
 }
 
-async function leerCache(key) {
-  try {
-    const crudo = await AsyncStorage.getItem(CACHE_KEY);
-    if (!crudo) return null;
-    const dato = JSON.parse(crudo);
-    const edad = Date.now() - Number(dato?.verifiedAt);
-    if (dato?.key !== key || !Number.isFinite(edad) || edad < 0 || edad > CACHE_MAX_MS ||
-        !Array.isArray(dato?.moduleCodes)) return null;
-    // Solo codigos de modulos definidos en la app, no valores arbitrarios del cache.
-    const permitidos = new Set(["Z001", "Z002"]);
-    if (dato.moduleCodes.some(x => !permitidos.has(x))) return null;
-    return dato.moduleCodes;
-  } catch (_) { return null; }
+function vigente(dato, key) {
+  const edad = Date.now() - Number(dato?.verifiedAt);
+  return Boolean(key && dato?.key === key && Number(dato.verifiedAt) > 0 &&
+    Number.isFinite(edad) && edad >= 0 && edad < CACHE_MAX_MS &&
+    Array.isArray(dato.moduleCodes) && dato.moduleCodes.every(x => permitidos.has(x)));
 }
 
-function esFalloDeRed(error) {
-  if (error?.response?.status) return false; // 401, 403, 500, etc.: nunca usar cache
-  return /network|timeout|timed out|ECONNABORTED|ENETUNREACH|ERR_NETWORK|fetch failed/i.test(
-    String(error?.code ?? "") + " " + String(error?.message ?? ""));
+async function escribirCache(dato) {
+  const tarea = colaCache.then(async () => {
+    if (dato) await AsyncStorage.setItem(CACHE_KEY, JSON.stringify(dato));
+    else await AsyncStorage.removeItem(CACHE_KEY);
+  });
+  colaCache = tarea.catch(() => { console.warn("[SAP][MODULOS] No se pudo actualizar cache."); });
+  await colaCache;
+}
+
+async function leerCache(key) {
+  try {
+    await colaCache;
+    const crudo = await AsyncStorage.getItem(CACHE_KEY);
+    const dato = crudo ? JSON.parse(crudo) : null;
+    return vigente(dato, key) ? dato : null;
+  } catch (_) { return null; }
 }
 
 export function SapModuleAccessProvider({ children }) {
   const { user, loading: authLoading } = useAuth();
-  const { employee, loading: employeeLoading } = useSapEmployee();
+  const { employee, loading: employeeLoading, origenPerfil, perfilVerificadoEn,
+    error: employeeError, retryable: profileRetryable, refreshing: employeeRefreshing, refresh: refreshEmployee } = useSapEmployee();
   const key = identidadAccesoSAP(user, employee);
+  const cuenta = user ? JSON.stringify([correoAutenticadoRH(user), texto(user.id ?? user.oid ?? user.azure_oid)]) : "";
   const [state, setState] = useState(inicial);
   const [revision, setRevision] = useState(0);
-  const refresh = useCallback(() => setRevision(x => x + 1), []);
+  const perfilEnValidacion = origenPerfil === "cache" && employeeRefreshing;
+  const consultaPerfil = JSON.stringify([
+    cuenta, key, origenPerfil, perfilVerificadoEn, perfilEnValidacion, revision,
+  ]);
+  const [, setClock] = useState(0);
+  const ultimoIntento = useRef(0);
+  const actualRef = useRef(inicial);
+  const bloqueados = useRef(new Set());
+  const cuentaRef = useRef("");
+  const publicar = useCallback(dato => { actualRef.current = dato; setState(dato); }, []);
+  // Reintentar tambien EmployeeSet si el origen del problema es el perfil.
+  const refresh = useCallback(() => refreshEmployee({ soloPermisos: true }), [refreshEmployee]);
 
   useEffect(() => {
     let activo = true;
-    if (authLoading || employeeLoading) return () => { activo = false; };
-    if (!user) { setState(inicial); return () => { activo = false; }; }
+    const anterior = actualRef.current;
+    const cambioCuenta = cuentaRef.current && cuentaRef.current !== cuenta;
+    cuentaRef.current = cuenta;
+    if (cambioCuenta || !cuenta && !authLoading) {
+      if (anterior.key) bloqueados.current.add(anterior.key);
+      publicar(inicial);
+      escribirCache(null);
+    }
+    if (authLoading || employeeLoading || !cuenta) return () => { activo = false; };
+    const publicarConsulta = dato => publicar({ ...dato, consulta: consultaPerfil });
+
     if (!key) {
-      setState({ key: "", loading: false, moduleCodes: [],
-        error: "No se pudo validar area y codigo de puesto desde EmployeeSet.", source: null });
+      if (perfilEnValidacion) {
+        publicarConsulta({ ...inicial, loading: true });
+        return () => { activo = false; };
+      }
+      if (!profileRetryable) {
+        if (anterior.key) bloqueados.current.add(anterior.key);
+        escribirCache(null);
+      }
+      publicarConsulta({ ...inicial, error: employeeError || "El perfil SAP no tiene estatus, area o puesto validos." });
       return () => { activo = false; };
     }
-    setState({ key, loading: true, moduleCodes: [], error: "", source: null });
+    if (anterior.key && anterior.key !== key) {
+      bloqueados.current.add(anterior.key);
+      escribirCache(null);
+    }
+    const previo = !cambioCuenta && !bloqueados.current.has(key) && vigente(anterior, key) ? anterior : null;
+    ultimoIntento.current = Date.now();
+    publicarConsulta(previo ? { ...previo, loading: false, refreshing: true, error: "" }
+      : { ...inicial, key, loading: true });
+
+    const usarUltima = async mensaje => {
+      const dato = bloqueados.current.has(key) ? null :
+        (vigente(actualRef.current, key) ? actualRef.current : await leerCache(key));
+      if (!activo) return;
+      if (vigente(dato, key) && !bloqueados.current.has(key)) {
+        publicarConsulta({ ...inicial, key, moduleCodes: dato.moduleCodes,
+          verifiedAt: dato.verifiedAt, source: "cache", warning: mensaje, retryable: true });
+      } else {
+        publicarConsulta(perfilEnValidacion
+          ? { ...inicial, key, loading: true }
+          : { ...inicial, key, error: mensaje + " Sin permisos guardados vigentes.", retryable: true });
+      }
+    };
+
     (async () => {
       try {
-        const red = await NetInfo.fetch();
-        const sinRed = red?.isConnected === false || red?.isInternetReachable === false;
-        if (sinRed) {
-          const codes = await leerCache(key);
+        // Mostrar cache valido desde el arranque, sin esperar la respuesta remota.
+        if (!previo && !bloqueados.current.has(key)) {
+          const copia = await leerCache(key);
           if (!activo) return;
-          setState(codes
-            ? { key, loading: false, moduleCodes: codes, error: "", source: "cache" }
-            : { key, loading: false, moduleCodes: [], error: "Sin internet y sin permisos SAP guardados vigentes.", source: null });
+          if (vigente(copia, key)) publicarConsulta({ ...inicial, ...copia, source: "cache", refreshing: true });
+        }
+        const red = await NetInfo.fetch();
+        if (!activo) return;
+        if (red?.isConnected === false || red?.isInternetReachable === false || origenPerfil !== "sap") {
+          await usarUltima("No fue posible revalidar el perfil y los modulos en linea.");
           return;
         }
         const codes = await consultarModulosAutorizadosSAP(employee);
         if (!activo) return;
-        try {
-          await AsyncStorage.setItem(CACHE_KEY, JSON.stringify({ key, verifiedAt: Date.now(), moduleCodes: codes }));
-        } catch (_) { /* Sin cache, los permisos online siguen siendo validos. */ }
-        if (activo) setState({ key, loading: false, moduleCodes: codes, error: "", source: "sap" });
+        if (!Array.isArray(codes) || !codes.every(x => permitidos.has(x))) throw Error("Autorizacion SAP invalida");
+        const dato = { key, verifiedAt: Date.now(), moduleCodes: codes };
+        bloqueados.current.delete(key);
+        // Una lista vacia confirmada tambien reemplaza la autorizacion anterior.
+        publicarConsulta({ ...inicial, ...dato, source: "sap" });
+        await escribirCache(dato);
       } catch (error) {
         if (!activo) return;
-        const codes = esFalloDeRed(error) ? await leerCache(key) : null;
-        if (!activo) return;
-        setState(codes
-          ? { key, loading: false, moduleCodes: codes, error: "", source: "cache" }
-          : { key, loading: false, moduleCodes: [], error: "No fue posible validar los modulos autorizados en SAP.", source: null });
-        if (__DEV__) console.warn("[SAP][MODULOS] Validacion sin autorizacion:", error?.message ?? error);
+        if (esFalloTemporalSAP(error)) {
+          await usarUltima("Fallo temporal al consultar autorizaciones SAP.");
+        } else {
+          // 401/403 definitivos, formato invalido u otros fallos no recuperables.
+          bloqueados.current.add(key);
+          publicarConsulta({ ...inicial, key, error: "No fue posible validar los modulos autorizados en SAP." });
+          await escribirCache(null);
+        }
+        console.warn("[SAP][MODULOS] Consulta no completada:", {
+          status: error?.response?.status ?? null, temporal: esFalloTemporalSAP(error),
+        });
       }
     })();
     return () => { activo = false; };
-  }, [authLoading, employeeLoading, user ? key : "", revision]);
+  }, [authLoading, employeeLoading, cuenta, key, employee, origenPerfil, perfilVerificadoEn, employeeError, profileRetryable, revision, publicar, perfilEnValidacion, consultaPerfil]);
 
-  // Impide reutilizar, incluso por un frame, permisos de un empleado anterior.
-  const actual = state.key === key && Boolean(key);
+  // Reintentar solo el catalogo si el perfil ya fue confirmado.
+  useEffect(() => {
+    if (!cuenta || !key || authLoading || employeeLoading || origenPerfil !== "sap") return;
+    let activo = true;
+    let comprobando = false;
+    const comprobar = async () => {
+      const dato = actualRef.current;
+      if (!activo || comprobando || AppState.currentState !== "active" ||
+          !dato.retryable || dato.loading || dato.refreshing ||
+          Date.now() - ultimoIntento.current < REINTENTO_SAP_MS) return;
+      comprobando = true;
+      try {
+        const red = await NetInfo.fetch();
+        if (activo && red.isConnected === true && red.isInternetReachable !== false &&
+            AppState.currentState === "active" && !actualRef.current.refreshing) {
+          ultimoIntento.current = Date.now();
+          setRevision(n => n + 1);
+        }
+      } catch (_) {} finally { comprobando = false; }
+    };
+    const timer = setInterval(comprobar, 60000);
+    const sub = AppState.addEventListener("change", estado => { if (estado === "active") comprobar(); });
+    return () => { activo = false; clearInterval(timer); sub.remove(); };
+  }, [cuenta, key, authLoading, employeeLoading, origenPerfil]);
+
+  // Comprobar caducidad tambien en memoria y al volver del segundo plano.
+  useEffect(() => {
+    if (!state.verifiedAt || !perfilVerificadoEn) return;
+    const vence = Math.min(state.verifiedAt, perfilVerificadoEn) + CACHE_MAX_MS;
+    const actualizar = () => setClock(n => n + 1);
+    const timer = setTimeout(actualizar, Math.max(0, vence - Date.now()));
+    const sub = AppState.addEventListener("change", estado => { if (estado === "active") actualizar(); });
+    return () => { clearTimeout(timer); sub.remove(); };
+  }, [state.verifiedAt, perfilVerificadoEn]);
+
+  const actual = Boolean(key && state.key === key);
+  const consultaVigente = state.consulta === consultaPerfil;
+  const edadPerfil = Date.now() - Number(perfilVerificadoEn);
+  const autorizado = actual && !authLoading && !employeeLoading && vigente(state, key) &&
+    Number(perfilVerificadoEn) > 0 && edadPerfil >= 0 && edadPerfil < CACHE_MAX_MS;
+  // Para el login: esperar resultado final, incluido el uso definitivo de cache.
+  const settled = Boolean(user) && !authLoading && !employeeLoading &&
+    !perfilEnValidacion && consultaVigente && !state.loading && !state.refreshing;
+  // En una sesion activa no ocultar autorizaciones vigentes durante revalidaciones.
+  const loading = Boolean(user) && (authLoading || employeeLoading || (!autorizado && !settled));
+  const error = settled && !autorizado
+    ? state.error || employeeError || (state.verifiedAt
+        ? "La autorizacion local ha vencido. Reintenta la consulta."
+        : "No fue posible validar tus permisos. Reintenta la consulta.")
+    : "";
   const value = useMemo(() => ({
-    loading: Boolean(user) && (authLoading || employeeLoading || (Boolean(key) && !actual) || (actual && state.loading)),
-    moduleCodes: actual ? state.moduleCodes : [],
-    error: !authLoading && !employeeLoading && user && !key
-      ? "El empleado no tiene codigos validos de area y puesto en SAP."
-      : actual ? state.error : "",
-    source: actual ? state.source : null,
+    loading, settled,
+    moduleCodes: autorizado ? state.moduleCodes : [],
+    error,
+    source: autorizado ? state.source : null,
+    refreshing: actual && state.refreshing,
+    warning: autorizado ? state.warning : "",
     refresh,
-  }), [user, authLoading, employeeLoading, key, actual, state, refresh]);
-
+  }), [loading, settled, autorizado, actual, state, error, refresh]);
   return <Context.Provider value={value}>{children}</Context.Provider>;
 }
 
